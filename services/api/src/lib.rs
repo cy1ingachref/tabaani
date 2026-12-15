@@ -81,6 +81,8 @@ pub fn router(state: AppState) -> Router {
         .route("/version", get(version))
         .route("/v1/ingest", get(ws::ingest_handler))
         .route("/v1/live", get(ws::live_handler))
+        .route("/v1/live/feed", get(ws::live_feed))
+        .route("/v1/live/stream", get(ws::live_stream))
         .route("/v1/stops/{id}/arrivals", get(arrivals))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
