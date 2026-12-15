@@ -1,13 +1,17 @@
 //! WebSocket handlers: `/v1/ingest` (pings up) and `/v1/live` (vehicle states
 //! down), both speaking the protobuf contract in `proto/tabaani/v1`.
 
-use std::sync::Arc;
-
+use axum::body::Body;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::response::IntoResponse;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Json, Response};
 use futures_util::StreamExt;
+use serde_json::json;
+use std::convert::Infallible;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::pb::{LiveFrame, PingBatch};
 use crate::state::StoredVehicle;
@@ -167,6 +171,130 @@ pub async fn snapshot(state: &AppState) -> anyhow::Result<LiveFrame> {
     Ok(LiveFrame { vehicles })
 }
 
-/// Unused-import guard: `Arc` is used by callers that wrap AppState.
-#[allow(dead_code)]
-fn _arc_marker(_: Arc<()>) {}
+fn frame_to_value(frame: &LiveFrame) -> serde_json::Value {
+    let vehicles: Vec<StoredVehicle> = frame
+        .vehicles
+        .iter()
+        .map(StoredVehicle::from_state)
+        .collect();
+    json!({ "vehicles": vehicles })
+}
+
+/// Live-feed snapshot as a JSON value, matching the WebSocket `LiveFrame` shape
+/// (`{ "vehicles": [...] }`). Served by the REST endpoints and as the initial
+/// frame of the SSE stream.
+pub async fn live_snapshot_value(state: &AppState) -> serde_json::Value {
+    match snapshot(state).await {
+        Ok(frame) => frame_to_value(&frame),
+        Err(e) => {
+            tracing::warn!(error = %e, "live snapshot failed (using empty feed)");
+            json!({ "vehicles": [] })
+        }
+    }
+}
+
+/// `GET /v1/live/feed` — JSON snapshot of the live feed.
+pub async fn live_feed(State(state): State<AppState>) -> impl IntoResponse {
+    let value = live_snapshot_value(&state).await;
+    (StatusCode::OK, Json(value))
+}
+
+/// `GET /v1/live/stream` — Server-Sent Events stream of live vehicle frames.
+///
+/// A snapshot is sent on connect, then each `live:all` pub/sub payload is
+/// decoded and forwarded as one `event: live` JSON frame (`{"vehicles":[...]}`).
+pub async fn live_stream(State(state): State<AppState>) -> Response {
+    let redis_url = state.redis_url().to_owned();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
+
+    let client = match redis::Client::open(redis_url) {
+        Ok(c) => c,
+        Err(e) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("live stream: redis unavailable ({e})"),
+            );
+        }
+    };
+    let mut pubsub = match client.get_async_pubsub().await {
+        Ok(p) => p,
+        Err(e) => {
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("live stream: pubsub unavailable ({e})"),
+            );
+        }
+    };
+    if let Err(e) = pubsub.subscribe("live:all").await {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &format!("live stream: subscribe failed ({e})"),
+        );
+    }
+
+    let snapshot = live_snapshot_value(&state).await;
+    let snapshot_event = match sse_live_event(&snapshot) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(error = %e, "live stream snapshot serialize failed");
+            Bytes::from("event: live\ndata: {\"vehicles\":[]}\n\n")
+        }
+    };
+
+    tokio::spawn(async move {
+        if tx.send(Ok(snapshot_event)).await.is_err() {
+            return;
+        }
+
+        let mut stream = pubsub.into_on_message();
+        while let Some(msg) = stream.next().await {
+            let payload = msg.get_payload_bytes();
+            if payload.is_empty() {
+                continue;
+            }
+            let frame = match LiveFrame::decode(payload) {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::debug!(error = %e, "live stream decode rejected");
+                    continue;
+                }
+            };
+            let value = frame_to_value(&frame);
+            let event = match sse_live_event(&value) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::debug!(error = %e, "live stream frame serialize failed");
+                    continue;
+                }
+            };
+            if tx.send(Ok(event)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let body = Body::from_stream(ReceiverStream::new(rx));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(body)
+        .expect("live stream response")
+}
+
+fn sse_live_event(value: &serde_json::Value) -> Result<Bytes, serde_json::Error> {
+    let payload = serde_json::to_string(value)?;
+    Ok(Bytes::from(format!("event: live\ndata: {payload}\n\n")))
+}
+
+fn error_response(status: StatusCode, msg: &str) -> Response {
+    let body = json!({ "error": "live stream unavailable", "message": msg });
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_string(&body).unwrap_or_else(
+            |_| "{\"error\":\"json encode failed\"}".to_string(),
+        )))
+        .expect("error response")
+}
