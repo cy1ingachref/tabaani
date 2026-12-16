@@ -1,0 +1,67 @@
+# Tabaani microservice CI.
+#
+# Runs the Rust workspace checks (fmt, clippy, tests) and builds the
+# microservice images defined in `deploy/services/tabaani/docker-compose.yaml`.
+# Triggered on push/PR to the tabaani service paths.
+
+name: tabaani
+
+on:
+  push:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "services/api/**"
+      - "services/matcher/**"
+      - "crates/transit-core/**"
+      - "proto/**"
+      - "tools/**"
+      - "deploy/services/tabaani/**"
+      - ".github/workflows/tabaani.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "services/api/**"
+      - "services/matcher/**"
+      - "crates/transit-core/**"
+      - "proto/**"
+      - "tools/**"
+      - "deploy/services/tabaani/**"
+      - ".github/workflows/tabaani.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-build:
+    name: rust checks + microservice image build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # HEAD (2026-11)
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: fmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: cargo test --workspace
+
+      - name: Build microservice images
+        run: docker compose -f deploy/services/tabaani/docker-compose.yaml build
