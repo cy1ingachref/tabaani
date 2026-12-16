@@ -1,0 +1,92 @@
+# docker-compose.yaml — tabaani microservice stack.
+#
+# Services:
+#   tabaani-redis     Redis 7 — live-state pub/sub, matcher XADD/XREADGROUP
+#                       streams, session state.
+#   tabaani-api       axum service: health/readiness, ingest (WS),
+#                       live (WS + REST JSON + SSE), arrivals.
+#   tabaani-matcher   Redis-Streams worker: pings in -> trip match -> live
+#                       vehicle states published to the `live:all` channel.
+#
+# Microservice contract (see README.md and docs/tabaani-as-microservice.md):
+#   GET  /healthz          ok (routing/ingress probe, does not need postgres)
+#   GET  /readyz           ok | degraded (postgres required for full ready)
+#   GET  /version          service metadata + git sha
+#   GET  /v1/live/feed     JSON snapshot of the live feed
+#   GET  /v1/live/stream   SSE stream of live vehicle frames
+#   GET  /v1/stops/{id}/arrivals  arrivals for a stop (ReST)
+#   WS   /v1/ingest        push PingBatch (protobuf) from riders' phones
+#   WS   /v1/live          push LiveFrame (protobuf) vehicle deltas
+#
+# Notes:
+#   - The matcher needs a GTFS directory (produced by `make data`). Mount it at
+#     `/data/gtfs/<version>` or set GTFS_DIR to its absolute location.
+#   - The api's /readyz reports "degraded" unless a Postgres is reachable
+#     (used by arrivals and the db tool). Put the postgres compose in a
+#     separate override if you need a full-stack gate.
+#
+# Build:
+#   docker compose -f deploy/services/tabaani/docker-compose.yaml build
+# Run:
+#   docker compose -f deploy/services/tabaani/docker-compose.yaml up
+# Stop:
+#   docker compose -f deploy/services/tabaani/docker-compose.yaml down
+
+services:
+  tabaani-redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - tabaani
+
+  tabaani-api:
+    build:
+      context: ../../../
+      dockerfile: deploy/services/tabaani/Dockerfile
+    environment:
+      BIND_ADDR: 0.0.0.0:8080
+      REDIS_URL: redis://tabaani-redis:6379
+      RUST_LOG: info
+    depends_on:
+      tabaani-redis:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    networks:
+      - tabaani
+    healthcheck:
+      test: ["CMD", "sh", "-c", "wget -qO- http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  tabaani-matcher:
+    build:
+      context: ../../../
+      dockerfile: deploy/services/tabaani/Dockerfile
+    entrypoint: ["/app/matcher"]
+    environment:
+      REDIS_URL: redis://tabaani-redis:6379
+      MATCHER_STREAM: pings:{default}
+      MATCHER_CONSUMER_GROUP: matcher
+      MATCHER_CONSUMER: matcher-1
+      RUST_LOG: info
+      # GTFS directory for the rail network (produce it with `make data`).
+      GTFS_DIR: /data/gtfs/0.1.0-dev
+    depends_on:
+      tabaani-redis:
+        condition: service_healthy
+    volumes:
+      # Relative to this compose file: repo/data/gtfs/build/0.1.0-dev.
+      - ../../../data/gtfs/build/0.1.0-dev:/data/gtfs/0.1.0-dev:ro
+    networks:
+      - tabaani
+
+networks:
+  tabaani:
+    driver: bridge
